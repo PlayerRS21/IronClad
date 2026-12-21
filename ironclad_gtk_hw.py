@@ -27,6 +27,7 @@ import ironclad_power as power
 import ironclad_services as services
 
 LOG = logging.getLogger("ironclad.ui.hw")
+DLOG = logging.getLogger("ironclad.ui.gtk")        # the logger the app log view shows (same as "notice:" lines)
 
 
 def _num(value):
@@ -232,8 +233,17 @@ def make_cooling_page(Page):
                 self.ctl_body.append(app.label(
                     "No fan or thermal control is exposed by this computer, so IRONCLAD offers no switch. "
                     "The reason is listed below.", "ic-muted", wrap=True))
+            self._fans = data.get("fans") or []
+            pwms = [c["entry"] for c in controllers if c["kind"] == "pwm"]
+            if len(pwms) >= 2:
+                self.ctl_body.append(self._all_row(pwms))
             for c in controllers:
                 self.ctl_body.append(self._controller_row(c))
+            for f in self._fans:
+                if not f.get("control"):
+                    self.ctl_body.append(app.label(
+                        f"{f['label']} ({f['chip']}): {f['rpm']} RPM, read-only. The kernel exposes no control for this fan.",
+                        "ic-muted", wrap=True))
             for b in data.get("blockers") or []:
                 self.blk_body.append(self._blocker_card(b))
             app.set_text(self.status, f"{len(data.get('fans') or [])} fan speed(s) readable · "
@@ -257,6 +267,55 @@ def make_cooling_page(Page):
                 return f"LEVEL {level.upper()}"[:20], "warn"
             return str(c.get("current") or "unknown").upper()[:20], "info"
 
+        def _slider(self, lo, hi, value, commit, fmt):
+            """A slider that applies only after the thumb rests for 0.7 s, so dragging never spams the helper."""
+            app = self.app
+            Gtk = app.Gtk
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 1)
+            sc.set_hexpand(True)
+            sc.set_digits(0)
+            sc.set_draw_value(True)
+            try:
+                sc.set_format_value_func(lambda _s, v: fmt(int(round(v))))
+            except Exception:
+                pass
+            if value is not None:
+                sc.set_value(max(lo, min(hi, value)))
+            st = {"t": None}
+
+            def changed(w):
+                if st["t"]:
+                    try:
+                        app.GLib.source_remove(st["t"])
+                    except Exception:
+                        pass
+                v = int(round(w.get_value()))
+
+                def fire():
+                    st["t"] = None
+                    commit(v)
+                    return False
+                st["t"] = app.GLib.timeout_add(700, fire)
+            sc.connect("value-changed", changed)
+            return sc
+
+        def _all_row(self, entries):
+            app = self.app
+            box = self._col(6)
+            box.add_css_class("ic-event")
+            box.add_css_class("ic-sev-info")
+            box.append(app.label(f"All {len(entries)} controllable fans together", "ic-section"))
+            box.append(self._slider(cooling.MIN_PERCENT, 100, None, lambda v: self._apply(
+                lambda: cooling.all_pwm_plan(entries, v), f"{v}% (all fans)"), lambda v: f"{v} %"))
+            buttons = self._row()
+            if any(e.get("enable_path") for e in entries):
+                buttons.append(self._btn("Auto (all)", lambda: self._apply(lambda: cooling.all_auto_plan(entries), "Auto")))
+            for _key, label, pct in cooling.PWM_PRESETS:
+                buttons.append(self._btn(f"{label} {pct}%", lambda p=pct: self._apply(
+                    lambda: cooling.all_pwm_plan(entries, p), f"{p}% (all fans)")))
+            box.append(buttons)
+            return box
+
         def _controller_row(self, c):
             app = self.app
             box = self._col(6)
@@ -276,8 +335,17 @@ def make_cooling_page(Page):
                 box.append(app.label("Currently " + (f"{fan['rpm']} RPM, " if fan else "") +
                                      (f"duty {entry['percent']}%" if entry.get("percent") is not None else "duty unknown"),
                                      "ic-caption"))
-                buttons.append(self._btn("Auto", lambda e=entry: self._apply(lambda: cooling.pwm_auto_plan(e), "Auto"),
-                                         tip="Hand the fan back to the driver/firmware."))
+                if entry.get("shared"):
+                    box.append(app.label("This chip has several fans but one speed switch: it moves all of them together.",
+                                         "ic-caption", wrap=True))
+                box.append(self._slider(cooling.MIN_PERCENT, 100, entry.get("percent"), lambda v, e=entry: self._apply(
+                    lambda: cooling.pwm_plan(e, v), f"{v}%"), lambda v: f"{v} %"))
+                if entry.get("enable_path"):
+                    buttons.append(self._btn("Auto", lambda e=entry: self._apply(lambda: cooling.pwm_auto_plan(e), "Auto"),
+                                             tip="Hand the fan back to the driver/firmware."))
+                else:
+                    box.append(app.label("This driver has no Auto switch for this fan; the firmware takes over again after a reboot.",
+                                         "ic-caption", wrap=True))
                 for _key, label, pct in cooling.PWM_PRESETS:
                     buttons.append(self._btn(f"{label} {pct}%", lambda e=entry, p=pct: self._apply(
                         lambda: cooling.pwm_plan(e, p), f"{p}%")))
@@ -285,6 +353,13 @@ def make_cooling_page(Page):
             elif c["kind"] == "thinkpad":
                 box.append(app.label("Levels 2 to 7; Auto lets the embedded controller decide. Level 2 is the quietest "
                                      "IRONCLAD will set.", "ic-caption", wrap=True))
+                lvl = str(c.get("level") or "")
+                n_tp = len([f for f in getattr(self, "_fans", []) if f.get("control") == "thinkpad"])
+                if n_tp > 1:
+                    box.append(app.label(f"ThinkPad firmware has one level for all {n_tp} fans; it cannot set them separately.",
+                                         "ic-caption", wrap=True))
+                box.append(self._slider(2, 7, int(lvl) if lvl.isdigit() else None, lambda v: self._apply(
+                    lambda: cooling.thinkpad_plan(str(v)), f"level {v}"), lambda v: f"level {v}"))
                 for key, label, _cmd in cooling.THINKPAD_PRESETS:
                     buttons.append(self._btn(label, lambda k=key, l=label: self._apply(
                         lambda: cooling.thinkpad_plan(k), "Auto" if k == "auto" else f"level {k}"),
@@ -1496,7 +1571,26 @@ def make_display_page(Base):
                     sc = app.Gtk.Scale.new_with_range(app.Gtk.Orientation.HORIZONTAL, 0, 100, 1)
                     sc.set_hexpand(True)
                     sc.set_value(round(100 * m["cur"] / m["max"]))
-                    state = {"t": None}
+                    state = {"t": None, "busy": False, "next": None}
+
+                    def send(mm, val, st):
+                        """ddcutil is slow and two calls on one bus collide ('display busy'): one at a time, newest value wins."""
+                        if st["busy"]:
+                            st["next"] = val
+                            return
+                        st["busy"] = True
+                        DLOG.info("display: external monitor %s brightness -> %d%%", mm.get("label", "?"), round(val))
+
+                        def fin(r, e):
+                            st["busy"] = False
+                            if e or not r or r[0] != 0:
+                                msg = str(e or ((r[2].strip().splitlines() or ["no answer"])[0] if r else "no answer"))[:140]
+                                DLOG.warning("display: monitor brightness failed: %s", msg)
+                                app.toast(f"Monitor brightness failed: {msg}")
+                            nxt, st["next"] = st["next"], None
+                            if nxt is not None:
+                                send(mm, nxt, st)
+                        app.run_bg(lambda: display.run(display.ddc_set_argv(mm, val), 15), fin)
 
                     def changed(w, mm=m, st=state):
                         if st["t"]:
@@ -1508,7 +1602,7 @@ def make_display_page(Base):
 
                         def fire():
                             st["t"] = None
-                            app.run_bg(lambda: display.run(display.ddc_set_argv(mm, val), 15), lambda r, e: None)
+                            send(mm, val, st)
                             return False
                         st["t"] = app.GLib.timeout_add(300, fire)
                     sc.connect("value-changed", changed)
@@ -1548,12 +1642,17 @@ def make_display_page(Base):
 
         def _set_bright(self, b, pct):
             app = self.app
+            DLOG.info("display: brightness %s -> %s%%", b["name"], round(pct))
 
             def done(res, error):
                 if error or not res:
+                    DLOG.warning("display: brightness failed: %s", error or "unknown error")
                     app.toast(f"Brightness change failed: {error or 'unknown error'}")
                 elif res[1] == "privilege":
+                    DLOG.info("display: brightness needs the helper (no logind/brightnessctl route)")
                     self._tune(display.brightness_plan(b, pct), "Change screen brightness", None)
+                else:
+                    DLOG.info("display: brightness set via %s", res[1])
             app.run_bg(lambda: display.set_brightness(b, pct), done)
 
         def _output_row(self, backend, o):
@@ -1599,21 +1698,49 @@ def make_display_page(Base):
             return card
 
         def _apply(self, backend, o, size, rate, scale, rotation):
+            import time
             app = self.app
+            if getattr(self, "_changing", False):
+                app.toast("A display change is still in progress.")
+                return
             try:
                 argv = display.apply_argv(backend, o, size[0], size[1], rate, scale, rotation)
                 back = display.current_argv(backend, o)
             except (ValueError, KeyError) as exc:
+                DLOG.warning("display: cannot apply to %s: %s", o.get("name"), exc)
                 app.toast(f"Cannot apply: {exc}")
                 return
+            self._changing = True
+            DLOG.info("display: %s -> %dx%d@%g scale %g %s (%s)", o["name"], size[0], size[1], rate, scale, rotation, backend)
+
+            def work():
+                rc, out, err = display.run(argv, 15)
+                ok, msg = display.command_ok(backend, rc, out, err)
+                if not ok:
+                    return False, msg, None
+                time.sleep(0.7)                                    # let the compositor finish before asking what it did
+                return True, "", display.verify(display.list_outputs(), o["name"], size[0], size[1])
 
             def done(res, error):
-                if error or not res or res[0] != 0:
-                    app.toast("The display tool refused that setting: " +
-                              str(error or ((res[2].strip().splitlines() or ["unknown error"])[0] if res else "unknown error"))[:160])
+                self._changing = False
+                if error or not res:
+                    DLOG.warning("display: change crashed: %s", error)
+                    app.toast(f"The display change failed: {error}")
                     return
+                ok, msg, seen = res
+                if not ok:
+                    DLOG.warning("display: %s refused the change: %s", backend, msg)
+                    app.toast("The display tool refused that setting: " + (msg or "unknown error"))
+                    return
+                if seen is False:
+                    DLOG.warning("display: %s accepted the change but %s did not switch to %dx%d", backend, o["name"], *size)
+                    app.toast(f"The tool accepted the setting but {o['name']} did not change (that mode may not be usable). "
+                              "Nothing was kept.")
+                    self._render_refresh()
+                    return
+                DLOG.info("display: %s changed%s", o["name"], "" if seen else " (could not re-check the mode)")
                 self._confirm(back, o["name"])
-            app.run_bg(lambda: display.run(argv, 15), done)
+            app.run_bg(work, done)
 
         def _confirm(self, back, name):
             app = self.app
@@ -1623,12 +1750,14 @@ def make_display_page(Base):
                 if st["done"]:
                     return False
                 st["done"] = True
+                DLOG.info("display: %s reverted to the previous setting", name)
                 app.run_bg(lambda: display.run(back, 15), lambda r, e: (app.toast(f"{name}: previous setting restored."),
                                                                          self._render_refresh()))
                 return False
 
             def keep(*_):
                 st["done"] = True
+                DLOG.info("display: %s setting kept", name)
                 if st["timer"]:
                     try:
                         app.GLib.source_remove(st["timer"])

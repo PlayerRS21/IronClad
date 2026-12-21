@@ -65,8 +65,9 @@ def _int(text) -> Optional[int]:
 
 
 def _glob(base, pattern):
+    """Matches in natural order (fan2 before fan10, hwmon2 before hwmon10)."""
     try:
-        return sorted(Path(base).glob(pattern))
+        return sorted(Path(base).glob(pattern), key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", p.name)])
     except OSError:
         return []
 
@@ -117,16 +118,23 @@ def discover(root="/") -> Dict[str, Any]:
             n = int(m.group(1))
             enable = chip / f"pwm{n}_enable"
             try:                                  # owner-write bit = root's write access (the helper is root)
-                writable = bool(path.stat().st_mode & 0o200) and bool(enable.stat().st_mode & 0o200)
+                writable = bool(path.stat().st_mode & 0o200)
             except OSError:
                 continue
+            has_enable = enable.exists()          # some drivers have no pwmN_enable: the speed file alone is the control
+            if has_enable:
+                try:
+                    writable = writable and bool(enable.stat().st_mode & 0o200)
+                except OSError:
+                    continue
             if not writable:
                 continue
             value = _int(_read(path))
             if value is not None and not 0 <= value <= 255:
                 value = None
             pwms.append({"id": f"{chip.name}:pwm{n}", "chip": chip_name, "hwmon": chip.name, "index": n,
-                         "path": str(path), "enable_path": str(enable), "enable": _read(enable),
+                         "path": str(path), "enable_path": str(enable) if has_enable else None,
+                         "enable": _read(enable) if has_enable else "", "chip_fans": [f["index"] for f in chip_fans.values()],
                          "value": value,
                          "percent": None if value is None else round(value * 100 / 255),
                          "fan": chip_fans.get(n)})
@@ -143,6 +151,28 @@ def discover(root="/") -> Dict[str, Any]:
         controllers.append({"id": pwm["id"], "kind": "pwm",
                             "label": f"{pwm['chip']} / {(fan or {}).get('label') or 'pwm' + str(pwm['index'])}",
                             "entry": pwm})
+
+    # which fan does each control move? pwmN <-> fanN; a chip with more fans than pwm switches shares them
+    by_id = {c["id"]: c for c in controllers}
+    for c in controllers:
+        if c["kind"] == "pwm":
+            e = c["entry"]
+            chip_pwms = [p for p in pwms if p["hwmon"] == e["hwmon"]]
+            chip_all = [f for f in fans if f["hwmon"] == e["hwmon"]]
+            if len(chip_pwms) == 1 and len(chip_all) > 1:      # one speed switch for several fans: it moves them all
+                mine = chip_all
+                e["shared"] = True
+            else:
+                mine = [f for f in chip_all if f["index"] == e["index"]]
+                e["shared"] = False
+            for f in mine:
+                f["control"] = c["id"]
+    if tp_control:
+        for f in fans:
+            if f["chip"] == "thinkpad" and not f.get("control"):
+                f["control"] = "thinkpad"
+    for f in fans:
+        f.setdefault("control", None)
 
     pp_path = root / PLATFORM_PROFILE.lstrip("/")
     choices = [c for c in _read(str(pp_path) + "_choices").split() if re.fullmatch(r"[a-z0-9_\-]{1,40}", c)]
@@ -264,12 +294,33 @@ def custom_percent(text) -> Optional[int]:
 
 def pwm_plan(entry: Dict[str, Any], percent) -> list:
     pct = clamp_percent(percent)
+    value = core.a_sysfs(entry["path"], str(round(pct * 255 / 100)))
+    if not entry.get("enable_path"):
+        return [value]
     remember_auto(entry["enable_path"], entry.get("enable") or "")
-    return [core.a_sysfs(entry["enable_path"], "1"), core.a_sysfs(entry["path"], str(round(pct * 255 / 100)))]
+    return [core.a_sysfs(entry["enable_path"], "1"), value]
 
 
 def pwm_auto_plan(entry: Dict[str, Any]) -> list:
+    """Back to firmware control. A fan with no pwmN_enable has no such switch: the plan is empty (the UI hides Auto)."""
+    if not entry.get("enable_path"):
+        return []
     return [core.a_sysfs(entry["enable_path"], auto_value(entry["enable_path"]))]
+
+
+def all_pwm_plan(entries, percent) -> list:
+    """One plan that sets every given fan to the same percentage."""
+    plan: list = []
+    for e in entries:
+        plan += pwm_plan(e, percent)
+    return plan
+
+
+def all_auto_plan(entries) -> list:
+    plan: list = []
+    for e in entries:
+        plan += pwm_auto_plan(e)
+    return plan
 
 
 def thinkpad_plan(key: str) -> list:

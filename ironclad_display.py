@@ -393,6 +393,32 @@ def current_argv(backend: str, out: Dict[str, Any]) -> List[str]:
     return apply_argv(backend, out, cur["w"], cur["h"], cur["rate"], out.get("scale", 1.0), out.get("rotation", "normal"))
 
 
+def command_ok(backend: str, rc: int, out: str, err: str) -> Tuple[bool, str]:
+    """Did the display tool really accept the change? hyprctl and kscreen-doctor can exit 0 and still print an error."""
+    text = ((out or "") + "\n" + (err or "")).strip()
+    first = (text.splitlines() or [""])[0][:160]
+    if rc != 0:
+        return False, first or f"exit code {rc}"
+    if backend == "hyprctl":
+        o = (out or "").strip()
+        if o and not o.lower().startswith("ok"):
+            return False, o.splitlines()[0][:160]
+    if backend == "kscreen-doctor" and re.search(r"(?i)\b(error|invalid|could not|failed|not found|unknown)\b", text):
+        return False, first
+    return True, ""
+
+
+def verify(info: Dict[str, Any], name: str, w: int, h: int) -> Optional[bool]:
+    """After a change: True = the output now runs that size, False = it does not, None = cannot tell (output not found)."""
+    for o in info.get("outputs") or []:
+        if o.get("name") == name:
+            cur = o.get("cur")
+            if not cur:
+                return None
+            return (cur["w"], cur["h"]) in ((w, h), (h, w))          # a rotated output may report the swapped size
+    return None
+
+
 def resolutions(out: Dict[str, Any]) -> List[Tuple[int, int]]:
     return sorted({(m["w"], m["h"]) for m in out["modes"]}, key=lambda s: -s[0] * s[1])
 
